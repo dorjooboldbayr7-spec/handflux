@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HandFlux — Real-time Hand Tracking</title>
+<style>
+  :root{
+    --bg:#05060a;
+    --panel:rgba(14,16,24,0.72);
+    --line:rgba(120,130,160,0.18);
+    --ink:#e8ecf6;
+    --ink-dim:#8a92a8;
+    --accent:#39e0c8;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%;background:var(--bg);color:var(--ink);
+    font-family:"SF Mono",ui-monospace,"Cascadia Code",Menlo,monospace;
+    overflow:hidden}
+
+  #stage{position:fixed;inset:0}
+  video{position:absolute;inset:0;width:100%;height:100%;
+    object-fit:cover;transform:scaleX(-1);opacity:0.55}
+  canvas{position:absolute;inset:0;width:100%;height:100%}
+
+  /* HUD */
+  .hud{position:absolute;top:18px;left:18px;z-index:5;
+    background:var(--panel);backdrop-filter:blur(14px);
+    border:1px solid var(--line);border-radius:14px;
+    padding:16px 18px;min-width:188px;
+    box-shadow:0 18px 50px rgba(0,0,0,0.45)}
+  .hud .row{display:flex;justify-content:space-between;align-items:baseline;
+    gap:18px;padding:5px 0;font-size:12px;letter-spacing:0.04em}
+  .hud .row + .row{border-top:1px solid var(--line)}
+  .hud .k{color:var(--ink-dim);text-transform:uppercase;font-size:10px}
+  .hud .v{color:var(--ink);font-weight:600;font-size:14px;
+    font-variant-numeric:tabular-nums}
+  .hud .v.accent{color:var(--accent)}
+  .hud .gesture{color:#ff8bd0}
+
+  .title{position:absolute;top:18px;right:18px;z-index:5;text-align:right}
+  .title h1{font-family:Georgia,"Times New Roman",serif;
+    font-size:22px;font-weight:600;letter-spacing:0.01em;font-style:italic}
+  .title p{color:var(--ink-dim);font-size:11px;margin-top:3px;
+    letter-spacing:0.12em;text-transform:uppercase}
+
+  /* start overlay */
+  #gate{position:absolute;inset:0;z-index:20;display:flex;
+    flex-direction:column;align-items:center;justify-content:center;
+    text-align:center;gap:22px;background:radial-gradient(
+      circle at 50% 40%,rgba(57,224,200,0.07),transparent 60%),var(--bg);
+    padding:24px}
+  #gate h2{font-family:Georgia,serif;font-style:italic;font-size:clamp(28px,6vw,46px);
+    font-weight:600;line-height:1.1;max-width:14ch}
+  #gate .sub{color:var(--ink-dim);font-size:13px;max-width:42ch;
+    line-height:1.7;letter-spacing:0.03em}
+  #go{appearance:none;border:1px solid var(--accent);
+    background:transparent;color:var(--accent);
+    font-family:inherit;font-size:13px;letter-spacing:0.14em;
+    text-transform:uppercase;padding:14px 30px;border-radius:40px;
+    cursor:pointer;transition:.25s}
+  #go:hover{background:var(--accent);color:#04110e;
+    box-shadow:0 0 40px rgba(57,224,200,0.5)}
+  #go:disabled{opacity:.5;cursor:wait;border-color:var(--ink-dim);color:var(--ink-dim)}
+  #gate .hint{color:var(--ink-dim);font-size:11px;letter-spacing:0.08em}
+
+  @media (max-width:560px){
+    .title h1{font-size:16px}
+    .hud{min-width:150px;padding:13px 14px}
+  }
+  @media (prefers-reduced-motion:reduce){#go{transition:none}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="cam" playsinline></video>
+  <canvas id="fx"></canvas>
+
+  <div class="hud" hidden id="hud">
+    <div class="row"><span class="k">Hands</span><span class="v accent" id="m-hands">0</span></div>
+    <div class="row"><span class="k">Fingers</span><span class="v" id="m-fingers">0</span></div>
+    <div class="row"><span class="k">Gesture</span><span class="v gesture" id="m-gesture">—</span></div>
+    <div class="row"><span class="k">FPS</span><span class="v" id="m-fps">0</span></div>
+  </div>
+
+  <div class="title" hidden id="title">
+    <h1>HandFlux</h1>
+    <p>real-time tracking</p>
+  </div>
+</div>
+
+<div id="gate">
+  <h2>Your hands, drawn in light.</h2>
+  <p class="sub">Real-time hand tracking in the browser. Move your hands in front of
+    the camera — the app maps 21 points per hand, recognizes gestures, and renders
+    the motion as living geometry. Nothing leaves your device.</p>
+  <button id="go">Enable camera</button>
+  <p class="hint">Best in Chrome · works on desktop &amp; mobile</p>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video = document.getElementById('cam');
+const canvas = document.getElementById('fx');
+const ctx = canvas.getContext('2d');
+const gate = document.getElementById('gate');
+const goBtn = document.getElementById('go');
+
+const mHands = document.getElementById('m-hands');
+const mFingers = document.getElementById('m-fingers');
+const mGesture = document.getElementById('m-gesture');
+const mFps = document.getElementById('m-fps');
+
+let landmarker = null;
+let running = false;
+let DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+// hand-skeleton connections (MediaPipe standard)
+const CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17]
+];
+const TIPS = [4,8,12,16,20];
+
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = window.innerWidth * DPR;
+  canvas.height = window.innerHeight * DPR;
+}
+window.addEventListener('resize', resize);
+resize();
+
+goBtn.addEventListener('click', start);
+
+async function start(){
+  goBtn.disabled = true;
+  goBtn.textContent = 'Loading model…';
+  try{
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await HandLandmarker.createFromOptions(fileset, {
+      baseOptions:{
+        modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate:"GPU"
+      },
+      runningMode:"VIDEO",
+      numHands:2
+    });
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:"user", width:{ideal:1280}, height:{ideal:720} },
+      audio:false
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    gate.hidden = true;
+    document.getElementById('hud').hidden = false;
+    document.getElementById('title').hidden = false;
+    running = true;
+    requestAnimationFrame(loop);
+  }catch(err){
+    goBtn.disabled = false;
+    goBtn.textContent = 'Enable camera';
+    document.querySelector('#gate .hint').textContent =
+      'Camera blocked or unavailable — check browser permissions and retry.';
+    console.error(err);
+  }
+}
+
+// ---- gesture classification ----
+function fingersUp(lm, handedness){
+  const up = [];
+  // thumb (x-axis, depends on hand)
+  if(handedness === 'Right')
+    up.push(lm[4].x < lm[3].x ? 1 : 0);
+  else
+    up.push(lm[4].x > lm[3].x ? 1 : 0);
+  // other fingers (y-axis)
+  for(let i=1;i<5;i++)
+    up.push(lm[TIPS[i]].y < lm[TIPS[i]-2].y ? 1 : 0);
+  return up;
+}
+
+function classify(up, lm){
+  const sum = up.reduce((a,b)=>a+b,0);
+  // pinch: thumb tip & index tip close together
+  const dx = lm[4].x - lm[8].x, dy = lm[4].y - lm[8].y;
+  const pinch = Math.hypot(dx,dy) < 0.06;
+  if(pinch) return 'PINCH';
+  if(sum === 0) return 'FIST';
+  if(sum === 5) return 'OPEN';
+  if(up[1] && up[2] && !up[3] && !up[4]) return 'PEACE';
+  if(up[0] && !up[1] && !up[2] && !up[3] && !up[4]) return 'THUMBS UP';
+  if(up[1] && !up[2] && !up[3] && !up[4]) return 'POINT';
+  return sum + ' UP';
+}
+
+// ---- rendering ----
+let hue = 0;
+let lastT = performance.now();
+let fpsSmooth = 0;
+
+function loop(now){
+  if(!running) return;
+
+  // FPS
+  const dt = now - lastT; lastT = now;
+  const fps = 1000/dt;
+  fpsSmooth = fpsSmooth ? fpsSmooth*0.9 + fps*0.1 : fps;
+
+  const res = landmarker.detectForVideo(video, now);
+
+  // trail effect: fade previous frame instead of full clear
+  ctx.fillStyle = 'rgba(5,6,10,0.28)';
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  hue = (hue + 1.5) % 360;
+
+  let totalFingers = 0;
+  let gestureLabel = '—';
+
+  if(res.landmarks && res.landmarks.length){
+    res.landmarks.forEach((lm, idx)=>{
+      const handed = res.handednesses?.[idx]?.[0]?.categoryName || 'Right';
+      // mirror x to match flipped video
+      const pts = lm.map(p=>({ x:(1-p.x)*canvas.width, y:p.y*canvas.height }));
+
+      const up = fingersUp(lm, handed);
+      totalFingers += up.reduce((a,b)=>a+b,0);
+      if(idx===0) gestureLabel = classify(up, lm);
+
+      drawHand(pts, hue + idx*60);
+    });
+  }
+
+  mHands.textContent = res.landmarks?.length || 0;
+  mFingers.textContent = totalFingers;
+  mGesture.textContent = gestureLabel;
+  mFps.textContent = Math.round(fpsSmooth);
+
+  requestAnimationFrame(loop);
+}
+
+function drawHand(pts, baseHue){
+  // connections — rainbow glowing lines
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  CONNECTIONS.forEach((c,i)=>{
+    const a = pts[c[0]], b = pts[c[1]];
+    const h = (baseHue + i*10) % 360;
+    ctx.strokeStyle = `hsl(${h} 95% 60%)`;
+    ctx.shadowColor = `hsl(${h} 95% 60%)`;
+    ctx.shadowBlur = 18*DPR;
+    ctx.lineWidth = 3*DPR;
+    ctx.beginPath();
+    ctx.moveTo(a.x,a.y);
+    ctx.lineTo(b.x,b.y);
+    ctx.stroke();
+  });
+
+  // long light-streaks from each fingertip (the "laser" look)
+  TIPS.forEach((t,i)=>{
+    const p = pts[t];
+    const wrist = pts[0];
+    const dirx = p.x - wrist.x, diry = p.y - wrist.y;
+    const len = 1.8;
+    const h = (baseHue + 200 + i*25) % 360;
+    const grad = ctx.createLinearGradient(p.x,p.y,
+      p.x+dirx*len, p.y+diry*len);
+    grad.addColorStop(0, `hsla(${h} 95% 65% / 0.9)`);
+    grad.addColorStop(1, `hsla(${h} 95% 65% / 0)`);
+    ctx.strokeStyle = grad;
+    ctx.shadowColor = `hsl(${h} 95% 65%)`;
+    ctx.shadowBlur = 12*DPR;
+    ctx.lineWidth = 2*DPR;
+    ctx.beginPath();
+    ctx.moveTo(p.x,p.y);
+    ctx.lineTo(p.x+dirx*len, p.y+diry*len);
+    ctx.stroke();
+  });
+
+  // joints — bright nodes
+  ctx.shadowBlur = 8*DPR;
+  pts.forEach((p,i)=>{
+    const h = (baseHue + i*8) % 360;
+    ctx.fillStyle = `hsl(${h} 95% 70%)`;
+    ctx.shadowColor = `hsl(${h} 95% 70%)`;
+    ctx.beginPath();
+    ctx.arc(p.x,p.y, (TIPS.includes(i)?5:3.2)*DPR, 0, Math.PI*2);
+    ctx.fill();
+  });
+  ctx.shadowBlur = 0;
+}
+</script>
+</body>
+</html>
